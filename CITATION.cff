@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "PQSeal: hybrid post-quantum file sealing"
+abstract: >-
+  A research prototype that combines ML-KEM-768/1024 with X25519 for file
+  sealing, with streaming AES-256-GCM, per-chunk key ratcheting, and
+  self-consistent public-key exchange.
+type: software
+authors:
+  - name: "PQSeal Thesis Prototype"
+version: 0.1.0
+license: MIT
+repository-code: "https://example.invalid/pqseal"
+keywords:
+  - post-quantum cryptography
+  - ML-KEM
+  - hybrid key establishment
