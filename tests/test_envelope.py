@@ -18,7 +18,12 @@ from pqseal.errors import (
     KeyEstablishmentError,
     KeyExistsError,
 )
-from pqseal.keys import generate_key_directory, load_identity
+from pqseal.keys import (
+    Signer,
+    generate_key_directory,
+    generate_signer_keypair,
+    load_identity,
+)
 
 
 def _encrypt(
@@ -244,7 +249,7 @@ def test_content_hash_detects_tampered_plaintext(
     _encrypt(sample_file, bundle, public_keys)
     header = read_header_from_path(bundle)
     assert header.content_hash is not None
-    assert header.version == 2
+    assert header.version == 3
 
     # Flip a byte in the ciphertext of chunk 0. The bundle still decrypts to
     # garbage, but the content hash catches the mismatch.
@@ -307,3 +312,228 @@ def test_v2_header_roundtrip_with_content_hash(
     reparsed = parse_header_bytes(header.raw)
     assert reparsed == header
     assert reparsed.content_hash == content_hash
+
+
+def test_v3_header_roundtrip_with_ed25519_signature(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """A v3 bundle header carries an Ed25519 signature that verifies against the plaintext."""
+    from pqseal.envelope import build_header
+
+    plaintext = sample_file.read_bytes()
+    header = build_header(
+        kem="ML-KEM-768",
+        session_id=b"\x02" * 16,
+        recipient_fp="0" * 64,
+        mlkem_ciphertext=b"\x00" * 1088,
+        ephemeral_public=b"\x00" * 32,
+        file_salt=b"\x00" * 16,
+        nonce_prefix=b"\x00" * 8,
+        chunk_size=1024,
+        plaintext_size=len(plaintext),
+        filename="data.bin",
+        plaintext=plaintext,
+    )
+    assert header.version == 3
+    assert header.ed25519_signature is not None
+    assert header.ed25519_public_key is not None
+    reparsed = parse_header_bytes(header.raw)
+    assert reparsed == header
+    assert reparsed.ed25519_signature == header.ed25519_signature
+    assert reparsed.ed25519_public_key == header.ed25519_public_key
+
+
+def test_encrypted_bundle_contains_valid_ed25519_signature(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """An encrypt/decrypt round trip produces a bundle whose signature verifies."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt(sample_file, bundle, public_keys)
+    header = read_header_from_path(bundle)
+    assert header.version == 3
+    assert header.ed25519_signature is not None
+    assert header.ed25519_public_key is not None
+
+    public_key = Ed25519PublicKey.from_public_bytes(header.ed25519_public_key)
+    public_key.verify(header.ed25519_signature, sample_file.read_bytes())
+
+    restored = tmp_path / "restored.txt"
+    decrypt_file(bundle, identity, restored)
+    assert restored.read_bytes() == sample_file.read_bytes()
+
+
+def test_tampered_ed25519_signature_is_rejected(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Flipping a byte of the stored signature fails verification on decrypt."""
+    import struct
+
+    from pqseal.envelope import HEADER_PREFIX, KEM_CIPHERTEXT_LEN
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt(sample_file, bundle, public_keys)
+    data = bytearray(bundle.read_bytes())
+
+    body_size = HEADER_PREFIX.size
+    # session_id (16) + recipient fp (32) + ct_len (2) + mlkem ciphertext
+    body_size += 16 + 32 + 2 + KEM_CIPHERTEXT_LEN["ML-KEM-768"]
+    # fixed fields before the Ed25519 signature
+    body_size += 32 + 16 + 8 + struct.calcsize(">IQH") + 32
+    sig_offset = HEADER_PREFIX.size + body_size
+    data[sig_offset] ^= 1
+    bundle.write_bytes(bytes(data))
+    with pytest.raises(DecryptionError):
+        decrypt_file(bundle, identity, tmp_path / "tampered.out")
+
+
+def test_tampered_ed25519_public_key_is_rejected(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Flipping a byte of the stored signing public key fails verification on decrypt."""
+    import struct
+
+    from pqseal.envelope import HEADER_PREFIX, KEM_CIPHERTEXT_LEN
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt(sample_file, bundle, public_keys)
+    data = bytearray(bundle.read_bytes())
+
+    pub_offset = (
+        HEADER_PREFIX.size
+        + 16
+        + 32
+        + 2
+        + KEM_CIPHERTEXT_LEN["ML-KEM-768"]
+        + 32
+        + 16
+        + 8
+        + struct.calcsize(">IQH")
+        + 32
+        + 64
+    )
+    data[pub_offset] ^= 1
+    bundle.write_bytes(bytes(data))
+    with pytest.raises(DecryptionError):
+        decrypt_file(bundle, identity, tmp_path / "tampered.out")
+
+
+def _encrypt_with_signer(
+    source: Path,
+    out: Path,
+    public_keys: dict[str, bytes],
+    signer: Signer,
+    *,
+    kem: str = "ML-KEM-768",
+    chunk_size: int = 17,
+):
+    return encrypt_file(source, out, public_keys, kem=kem, chunk_size=chunk_size, signer=signer)
+
+
+def test_persistent_signer_roundtrip(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Encrypt with a persistent signer and verify the signature on decrypt."""
+    signer_dir = tmp_path / "signer"
+    signer = generate_signer_keypair(signer_dir)
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt_with_signer(sample_file, bundle, public_keys, signer)
+    header = read_header_from_path(bundle)
+    assert header.version == 3
+    assert header.ed25519_public_key == signer.public_key
+    assert header.ed25519_signature is not None
+
+    restored = tmp_path / "restored.txt"
+    result = decrypt_file(bundle, identity, restored)
+    assert restored.read_bytes() == sample_file.read_bytes()
+    assert result.signature_verified
+    assert result.signer_public_key == signer.public_key
+
+
+def test_persistent_signer_pin_matches(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Decrypt with --expect-signer-fingerprint matching the signer."""
+    signer_dir = tmp_path / "signer"
+    signer = generate_signer_keypair(signer_dir)
+    fingerprint = signer.fingerprint
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt_with_signer(sample_file, bundle, public_keys, signer)
+
+    restored = tmp_path / "restored.txt"
+    result = decrypt_file(bundle, identity, restored, expected_signer_fingerprint=fingerprint)
+    assert restored.read_bytes() == sample_file.read_bytes()
+    assert result.signature_verified
+
+
+def test_persistent_signer_pin_mismatch_is_rejected(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Decrypt with a wrong signer fingerprint pin fails."""
+    signer_dir = tmp_path / "signer"
+    signer = generate_signer_keypair(signer_dir)
+
+    bundle = tmp_path / "share.pqseal"
+    _encrypt_with_signer(sample_file, bundle, public_keys, signer)
+
+    wrong_fp = "0" * 64
+    with pytest.raises(DecryptionError, match="signer fingerprint does not match"):
+        decrypt_file(
+            bundle, identity, tmp_path / "restored.txt", expected_signer_fingerprint=wrong_fp
+        )
+
+
+def test_persistent_signer_pin_on_ephemeral_bundle_is_rejected(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Pinning a signer fingerprint on an ephemeral-signed bundle fails (fingerprints won't match)."""
+    bundle = tmp_path / "share.pqseal"
+    _encrypt(sample_file, bundle, public_keys)  # ephemeral signer
+
+    # The ephemeral signer's fingerprint won't match any persistent one
+    with pytest.raises(DecryptionError, match="signer fingerprint does not match"):
+        decrypt_file(
+            bundle, identity, tmp_path / "restored.txt", expected_signer_fingerprint="0" * 64
+        )
+
+
+def test_ephemeral_signer_still_works(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes], identity
+) -> None:
+    """Default behavior without --signer remains ephemeral signing."""
+    bundle = tmp_path / "share.pqseal"
+    _encrypt(sample_file, bundle, public_keys)
+    header = read_header_from_path(bundle)
+    # Different public key each time (ephemeral)
+    assert header.ed25519_public_key is not None
+    assert len(header.ed25519_public_key) == 32
+
+    restored = tmp_path / "restored.txt"
+    result = decrypt_file(bundle, identity, restored)
+    assert restored.read_bytes() == sample_file.read_bytes()
+    assert result.signature_verified
+    assert result.signer_public_key == header.ed25519_public_key
+
+
+def test_different_signers_produce_different_public_keys(
+    sample_file: Path, tmp_path: Path, public_keys: dict[str, bytes]
+) -> None:
+    """Two different signer directories produce different signing keys."""
+    signer1 = generate_signer_keypair(tmp_path / "signer1")
+    signer2 = generate_signer_keypair(tmp_path / "signer2")
+    assert signer1.public_key != signer2.public_key
+    assert signer1.fingerprint != signer2.fingerprint
+
+    bundle1 = tmp_path / "share1.pqseal"
+    bundle2 = tmp_path / "share2.pqseal"
+    _encrypt_with_signer(sample_file, bundle1, public_keys, signer1)
+    _encrypt_with_signer(sample_file, bundle2, public_keys, signer2)
+
+    h1 = read_header_from_path(bundle1)
+    h2 = read_header_from_path(bundle2)
+    assert h1.ed25519_public_key == signer1.public_key
+    assert h2.ed25519_public_key == signer2.public_key
+    assert h1.ed25519_public_key != h2.ed25519_public_key

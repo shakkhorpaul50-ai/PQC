@@ -2,17 +2,9 @@
 setlocal
 cd /d "%~dp0"
 
-where uv >nul 2>nul
-if errorlevel 1 (
-    echo uv was not found on PATH.
-    echo Install uv from https://docs.astral.sh/uv/ and run this file again.
-    pause
-    exit /b 1
-)
-
 if not exist ".venv\Scripts\python.exe" (
-    echo Creating Python 3.12 virtual environment...
-    uv venv --python 3.12 .venv
+    echo Creating Python 3.10 virtual environment...
+    python -m venv --python 3.10 .venv
     if errorlevel 1 (
         echo Failed to create the virtual environment.
         pause
@@ -21,7 +13,9 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo Installing PQSeal and development dependencies...
-uv pip install --python ".venv\Scripts\python.exe" -e ".[dev]"
+call .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
 if errorlevel 1 (
     echo Installation failed.
     pause

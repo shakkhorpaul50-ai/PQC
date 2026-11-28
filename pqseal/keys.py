@@ -9,6 +9,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+)
 from cryptography.hazmat.primitives.asymmetric.mlkem import (
     MLKEM768PrivateKey,
     MLKEM768PublicKey,
@@ -405,3 +408,133 @@ def write_public_key_directory(
     )
     write_json_atomic(out / "meta.json", meta, mode=0o644)
     return meta
+
+
+# --- Persistent Ed25519 signer keypair --------------------------------------
+#
+# The signer is deliberately kept OUT of the recipient identity: it is not in
+# KEY_SPECS, KEY_ORDER, or the combined fingerprint, so adding or replacing a
+# signing key never invalidates existing key directories or .pqsealkey files.
+# The signer public key travels in the bundle header's 32-byte
+# ed25519_public_key field, and receivers pin it out-of-band via
+# --expect-signer-fingerprint (SHA-256 of the 32-byte public key).
+
+SIGNER_META_FORMAT = "pqseal-signer-v1"
+SIGNER_SEED_LEN = 32
+SIGNER_PUB_LEN = 32
+SIGNER_SEED_FILE = "ed25519.signer.sk"
+SIGNER_PUB_FILE = "ed25519.signer.pub"
+SIGNER_META_PATH = "meta.json"
+
+
+@dataclass(frozen=True)
+class Signer:
+    directory: Path
+    private_key: Ed25519PrivateKey
+    public_key: bytes
+    fingerprint: str
+    warnings: tuple[str, ...]
+
+
+def generate_signer_keypair(out_dir: Path, force: bool = False) -> Signer:
+    """Generate a persistent Ed25519 signer keypair.
+
+    Writes ``ed25519.signer.sk`` (0o600), ``ed25519.signer.pub`` (0o644), and
+    ``meta.json`` into ``out_dir``. The fingerprint printed is SHA-256 of the
+    32-byte public key: exchange that value out-of-band and pin it on the
+    receiver side with ``--expect-signer-fingerprint``.
+    """
+    out = Path(out_dir)
+    if out.exists() and not out.is_dir():
+        raise KeyMaterialError(f"signer output is not a directory: {out}")
+
+    files = {
+        "seed": out / SIGNER_SEED_FILE,
+        "pub": out / SIGNER_PUB_FILE,
+        "meta": out / SIGNER_META_PATH,
+    }
+    if any(path.exists() for path in files.values()) and not force:
+        raise KeyExistsError(f"{out} already contains signer material (use --force to overwrite)")
+
+    signing_key = Ed25519PrivateKey.generate()
+    seed = signing_key.private_bytes_raw()
+    public = signing_key.public_key().public_bytes_raw()
+    if len(seed) != SIGNER_SEED_LEN or len(public) != SIGNER_PUB_LEN:
+        raise KeyMaterialError("generated Ed25519 signer has an unexpected key size")
+
+    meta = {
+        "format": SIGNER_META_FORMAT,
+        "created_unix": int(time.time()),
+        "algorithm": "Ed25519",
+        "fingerprint": key_fingerprint(public),
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    created = [path for path in files.values() if not path.exists()]
+    try:
+        atomic_write_secret(files["seed"], seed)
+        atomic_write(files["pub"], public, mode=0o644)
+        write_json_atomic(files["meta"], meta, mode=0o644)
+    except BaseException:
+        if not force:
+            for path in created:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+        raise
+
+    return Signer(out, signing_key, public, key_fingerprint(public), ())
+
+
+def load_signer_keypair(directory: Path) -> Signer:
+    """Load a signer directory; fail closed on any inconsistency.
+
+    Verifies that the public key derives from the stored seed and that the
+    meta fingerprint (when present) matches. Any mismatch is fatal: a signer
+    whose public key does not match its secret would silently change the
+    signature attribution of every bundle it produces.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        if directory.is_file():
+            # User pointed at one of the signer files (.sk / .pub / meta.json)
+            # instead of the folder that holds them. Point them at the parent.
+            raise KeyMaterialError(
+                f"signer path {directory} is a file, not a signer directory; "
+                f"pass the folder that contains it ({directory.parent})"
+            )
+        raise KeyMaterialError(f"signer directory does not exist: {directory}")
+
+    seed = read_exact(directory / SIGNER_SEED_FILE, SIGNER_SEED_LEN, label="signer seed")
+    public = read_exact(directory / SIGNER_PUB_FILE, SIGNER_PUB_LEN, label="signer public key")
+
+    warnings: list[str] = []
+    try:
+        private = Ed25519PrivateKey.from_private_bytes(seed)
+        derived = private.public_key().public_bytes_raw()
+    except Exception as exc:
+        raise KeyMaterialError("could not load the Ed25519 signer private key") from exc
+    if not hmac.compare_digest(derived, public):
+        raise KeyMismatchError("signer public key does not match its seed; refusing to sign")
+
+    meta_path = directory / SIGNER_META_PATH
+    if meta_path.exists() or meta_path.is_symlink():
+        meta = read_json_limited(meta_path, max_size=64 * 1024, label="signer meta.json")
+        if not isinstance(meta, dict):
+            raise FormatError("signer meta.json must contain a JSON object")
+        if meta.get("format") != SIGNER_META_FORMAT:
+            warnings.append(
+                f"signer meta.json format is {meta.get('format')!r}; "
+                f"expected {SIGNER_META_FORMAT!r}"
+            )
+        recorded = meta.get("fingerprint")
+        if recorded is None:
+            warnings.append("signer meta.json has no fingerprint")
+        elif not isinstance(recorded, str):
+            raise FormatError("signer meta.json fingerprint is not text")
+        elif not hmac.compare_digest(recorded.lower(), key_fingerprint(public)):
+            raise KeyMismatchError(
+                "signer public key does not match the fingerprint recorded in meta.json"
+            )
+    else:
+        warnings.append("signer directory has no meta.json; fingerprint was not verified")
+
+    return Signer(directory, private, public, key_fingerprint(public), tuple(warnings))

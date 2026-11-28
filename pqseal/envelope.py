@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import BinaryIO
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -23,7 +27,7 @@ from .errors import (
     KeyEstablishmentError,
     KeyMaterialError,
 )
-from .fingerprints import combined_fingerprint, fingerprint_bytes
+from .fingerprints import combined_fingerprint, fingerprint_bytes, key_fingerprint
 from .io import (
     atomic_stream_writer,
     ensure_absent,
@@ -33,6 +37,7 @@ from .io import (
 from .keys import (
     KEM_CIPHERTEXT_LEN,
     Identity,
+    Signer,
     kem_byte,
     kem_name_from_byte,
     normalize_kem,
@@ -40,14 +45,16 @@ from .keys import (
 )
 
 MAGIC = b"PQSEAL1\n"
-VERSION = 2
+VERSION = 3
 V1_VERSION = 1
+V2_VERSION = 2
 FLAGS = 0
 HEADER_PREFIX = struct.Struct(">8sBBBBI")
 CHUNK_FRAME = struct.Struct(">IB")
 _CT_LEN = struct.Struct(">H")
-_FIXED_BODY = struct.Struct(">32s16s8sIQH32s")
+_FIXED_BODY = struct.Struct(">32s16s8sIQH32s64s32s")
 _FIXED_BODY_V1 = struct.Struct(">32s16s8sIQH")
+_FIXED_BODY_V2 = struct.Struct(">32s16s8sIQH32s")
 MAX_HEADER_BODY = 8192
 MAX_CHUNK_SIZE = 16 * 1024 * 1024
 DEFAULT_CHUNK_SIZE = 1024 * 1024
@@ -74,6 +81,8 @@ class Header:
     plaintext_size: int
     filename: str
     content_hash: bytes | None
+    ed25519_signature: bytes | None
+    ed25519_public_key: bytes | None
     raw: bytes
 
 
@@ -95,6 +104,8 @@ class DecryptResult:
     kem: str
     session_id: bytes
     filename: str
+    signature_verified: bool
+    signer_public_key: bytes | None
 
 
 def build_header(
@@ -109,7 +120,9 @@ def build_header(
     chunk_size: int,
     plaintext_size: int,
     filename: str,
+    plaintext: bytes | None = None,
     content_hash: bytes | None = None,
+    signer: Signer | None = None,
 ) -> Header:
     canonical = normalize_kem(kem)
     if len(session_id) != SESSION_ID_LEN:
@@ -136,14 +149,51 @@ def build_header(
     if len(name_bytes) > MAX_FILENAME_BYTES:
         raise FormatError("filename is too long for the bundle header")
 
-    if content_hash is not None:
+    ed25519_signature = None
+    ed25519_public_key = None
+    if plaintext is not None:
+        # v3: sign the plaintext with Ed25519.
+        # Default: ephemeral key pair (private key discarded after signing).
+        # Persistent: a Signer whose public key travels in the header and can
+        # be pinned out-of-band by the receiver via --expect-signer-fingerprint.
+        if signer is not None:
+            ed25519_public_key = signer.public_key
+            ed25519_signature = signer.private_key.sign(plaintext)
+        else:
+            signing_key = Ed25519PrivateKey.generate()
+            ed25519_public_key = signing_key.public_key().public_bytes_raw()
+            ed25519_signature = signing_key.sign(plaintext)
         body_version = VERSION
+        effective_hash = (
+            content_hash if content_hash is not None else hashlib.sha256(plaintext).digest()
+        )
         body = (
             session_id
             + fp_bytes
             + _CT_LEN.pack(len(mlkem_ciphertext))
             + mlkem_ciphertext
             + _FIXED_BODY.pack(
+                ephemeral_public,
+                file_salt,
+                nonce_prefix,
+                chunk_size,
+                plaintext_size,
+                len(name_bytes),
+                effective_hash,
+                ed25519_signature,
+                ed25519_public_key,
+            )
+            + name_bytes
+        )
+        content_hash = effective_hash
+    elif content_hash is not None:
+        body_version = V2_VERSION
+        body = (
+            session_id
+            + fp_bytes
+            + _CT_LEN.pack(len(mlkem_ciphertext))
+            + mlkem_ciphertext
+            + _FIXED_BODY_V2.pack(
                 ephemeral_public,
                 file_salt,
                 nonce_prefix,
@@ -197,6 +247,8 @@ def build_header(
         plaintext_size=plaintext_size,
         filename=safe_name,
         content_hash=content_hash,
+        ed25519_signature=ed25519_signature,
+        ed25519_public_key=ed25519_public_key,
         raw=raw,
     )
 
@@ -207,7 +259,7 @@ def parse_header_bytes(data: bytes) -> Header:
     magic, version, flags, kem_id, reserved, header_len = HEADER_PREFIX.unpack_from(data, 0)
     if magic != MAGIC:
         raise FormatError("not a PQSeal bundle")
-    if version not in (V1_VERSION, VERSION):
+    if version not in (V1_VERSION, V2_VERSION, VERSION):
         raise FormatError(f"unsupported bundle version: {version}")
     if flags != FLAGS:
         raise FormatError("unsupported bundle flags")
@@ -237,8 +289,11 @@ def parse_header_bytes(data: bytes) -> Header:
         mlkem_ciphertext = body[pos : pos + ct_len]
         pos += ct_len
         body_v1_size = _FIXED_BODY_V1.size
-        body_v2_size = _FIXED_BODY.size
+        body_v2_size = _FIXED_BODY_V2.size
+        body_v3_size = _FIXED_BODY.size
         body_size = len(body)
+        ed25519_signature = None
+        ed25519_public_key = None
         if version == V1_VERSION and body_size >= body_v1_size:
             (
                 ephemeral_public,
@@ -250,6 +305,17 @@ def parse_header_bytes(data: bytes) -> Header:
             ) = _FIXED_BODY_V1.unpack_from(body, pos)
             pos += body_v1_size
             content_hash = None
+        elif version == V2_VERSION:
+            (
+                ephemeral_public,
+                file_salt,
+                nonce_prefix,
+                chunk_size,
+                plaintext_size,
+                name_len,
+                content_hash,
+            ) = _FIXED_BODY_V2.unpack_from(body, pos)
+            pos += body_v2_size
         else:
             (
                 ephemeral_public,
@@ -259,8 +325,10 @@ def parse_header_bytes(data: bytes) -> Header:
                 plaintext_size,
                 name_len,
                 content_hash,
+                ed25519_signature,
+                ed25519_public_key,
             ) = _FIXED_BODY.unpack_from(body, pos)
-            pos += body_v2_size
+            pos += body_v3_size
         name_bytes = body[pos : pos + name_len]
         pos += name_len
     except struct.error as exc:
@@ -308,6 +376,8 @@ def parse_header_bytes(data: bytes) -> Header:
         plaintext_size=plaintext_size,
         filename=filename,
         content_hash=content_hash,
+        ed25519_signature=ed25519_signature,
+        ed25519_public_key=ed25519_public_key,
         raw=raw,
     )
 
@@ -387,6 +457,7 @@ def encrypt_file(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     force: bool = False,
     expect_fingerprint: str | None = None,
+    signer: Signer | None = None,
 ) -> EncryptResult:
     source = Path(source)
     out_path = Path(out_path)
@@ -435,7 +506,9 @@ def encrypt_file(
         chunk_size=chunk_size,
         plaintext_size=plaintext_size,
         filename=filename,
+        plaintext=plaintext,
         content_hash=content_hash,
+        signer=signer,
     )
     file_key = derive_file_key(encapsulation.session_key, session_id, recipient_fp, file_salt)
 
@@ -507,7 +580,25 @@ def decrypt_file(
     out_path: Path,
     *,
     force: bool = False,
+    expected_signer_fingerprint: str | None = None,
 ) -> DecryptResult:
+    """Decrypt a bundle, with optional out-of-band signer pinning.
+
+    ``expected_signer_fingerprint`` (SHA-256 hex of a 32-byte Ed25519 public
+    key, as printed by ``pqseal signer``) makes this call fail closed unless
+    the bundle's header carries exactly that signer public key. It proves the
+    signature was made by the pinned signer, not by an unknown third party.
+    A pin is only enforced on v3 bundles that actually carry a signature;
+    v1/v2 bundles are rejected when a pin is set, because they have no
+    signer identity to pin.
+    """
+    if expected_signer_fingerprint is not None:
+        try:
+            expected_signer_fp = fingerprint_bytes(expected_signer_fingerprint).hex()
+        except FormatError as exc:
+            raise DecryptionError(str(exc)) from exc
+    else:
+        expected_signer_fp = None
     bundle_path = Path(bundle_path)
     if not bundle_path.is_file():
         raise DecryptionError(f"bundle does not exist: {bundle_path}")
@@ -533,6 +624,21 @@ def decrypt_file(
             identity.x25519_secret,
             header.recipient_fp,
         )
+
+        if expected_signer_fp is not None:
+            # Pinning is only applicable to v3 bundles that include a signer.
+            if header.ed25519_public_key is None:
+                raise DecryptionError(
+                    "signer fingerprint pin provided but bundle has no Ed25519 signer"
+                )
+            # Compare the stored fingerprint (hex) with the expected one.
+            if not hmac.compare_digest(
+                key_fingerprint(header.ed25519_public_key), expected_signer_fp
+            ):
+                raise DecryptionError(
+                    "signer fingerprint does not match the bundle's signer public key"
+                )
+
         file_key = derive_file_key(
             session_key,
             header.session_id,
@@ -553,6 +659,9 @@ def decrypt_file(
         final_seen = False
         state = file_key
         content_hash = hashlib.sha256() if header.content_hash is not None else None
+        all_plaintext = bytearray()
+        signature_verified = False
+        signer_public_key = header.ed25519_public_key
         with atomic_stream_writer(target, mode=0o600) as dst:
             while True:
                 frame = src.read(CHUNK_FRAME.size)
@@ -597,6 +706,7 @@ def decrypt_file(
                 if len(plaintext) != ct_len - 16:
                     raise DecryptionError("bundle chunk decrypted to an invalid length")
                 dst.write(plaintext)
+                all_plaintext.extend(plaintext)
                 if content_hash is not None:
                     content_hash.update(plaintext)
                 total += len(plaintext)
@@ -622,6 +732,17 @@ def decrypt_file(
                     "the bundle was tampered after encryption"
                 )
 
+            # Verify Ed25519 signature (sender authentication, v3 bundles)
+            if header.ed25519_signature is not None and header.ed25519_public_key is not None:
+                try:
+                    public_key = Ed25519PublicKey.from_public_bytes(header.ed25519_public_key)
+                    public_key.verify(header.ed25519_signature, bytes(all_plaintext))
+                except Exception as exc:
+                    raise DecryptionError(
+                        "Ed25519 signature verification failed; the bundle was tampered or the sender's identity is unverified"
+                    ) from exc
+                signature_verified = True
+
     return DecryptResult(
         output=target,
         plaintext_size=total,
@@ -629,4 +750,6 @@ def decrypt_file(
         kem=header.kem,
         session_id=header.session_id,
         filename=header.filename,
+        signature_verified=signature_verified,
+        signer_public_key=signer_public_key,
     )

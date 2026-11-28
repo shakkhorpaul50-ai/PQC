@@ -19,12 +19,21 @@ from .envelope import (
     read_header_from_path,
 )
 from .errors import PQSealError
-from .fingerprints import KEY_ORDER, fingerprint_dict, format_fingerprint, short_fingerprint
+from .fingerprints import (
+    KEY_ORDER,
+    fingerprint_dict,
+    format_fingerprint,
+    key_fingerprint,
+    short_fingerprint,
+)
 from .keyfile import export_keyfile, fingerprint_source, import_keyfile, load_recipient_source
 from .keys import (
     KEY_SPECS,
+    SIGNER_PUB_FILE,
     generate_key_directory,
+    generate_signer_keypair,
     load_identity,
+    load_signer_keypair,
     normalize_kem,
 )
 from .version import __version__
@@ -100,9 +109,62 @@ def cmd_fingerprint(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_signer(args: argparse.Namespace) -> int:
+    info = generate_signer_keypair(Path(args.out), force=args.force)
+    print(f"signer directory: {info.directory.resolve()}")
+    print(f"signer public key: {info.public_key.hex()}")
+    print(f"signer fingerprint: {format_fingerprint(info.fingerprint)}")
+    print(f"signer short fingerprint: {short_fingerprint(info.fingerprint)}")
+    print(
+        "Share the fingerprint out-of-band; use --expect-signer-fingerprint on decrypt to pin it."
+    )
+    _print_warnings(info.warnings)
+    return 0
+
+
+def _resolve_signer_path(value: str) -> Path:
+    """Accept a signer directory, or one of its files (``*.signer.sk``/``*.signer.pub``/``meta.json``),
+    and resolve to the directory that actually holds the keypair.
+
+    Mirrors the ".pqsealkey auto-suffix" behaviour: give the thing you see in
+    Explorer and the tool finds the signer home from it.
+    """
+    path = Path(value)
+    if path.is_dir():
+        return path
+    if path.is_file():
+        # Pointing at a signer file (the common case: user typed the .sk they
+        # saw in File Manager) — resolve to its parent directory.
+        return path.parent
+    return path
+
+
+def _expect_signer_fingerprint_value(value: str) -> str:
+    """Accept any of: a signer directory, a ``*.signer.pub`` file, or a raw
+    64-character hex fingerprint, and resolve it to the hex fingerprint the
+    decrypt pin actually checks.
+
+    This lets a receiver "identify the sender" by pointing at the public key
+    file they obtained from the sender out-of-band — no manual hashing needed.
+    """
+    path = Path(value)
+    if path.is_file() or path.is_dir():
+        signer_dir = _resolve_signer_path(value)
+        pub = signer_dir / SIGNER_PUB_FILE
+        if pub.is_file():
+            # Compute the fingerprint from the public key file.
+            return key_fingerprint(pub.read_bytes())
+        # If it's a directory without a signer pub file, fall through and let
+        # the hex path raise a clear error.
+    # Treat as a raw hex fingerprint (validate length; fingerprint_bytes does
+    # the actual validation on the decrypt side).
+    return value
+
+
 def cmd_encrypt(args: argparse.Namespace) -> int:
     recipient_keys, _meta, warnings = load_recipient_source(Path(args.to))
     kem = _resolve_kem(args.kem)
+    signer = load_signer_keypair(_resolve_signer_path(args.signer)) if args.signer else None
     result = encrypt_file(
         Path(args.file),
         Path(args.out),
@@ -111,6 +173,7 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
         chunk_size=args.chunk_size,
         force=args.force,
         expect_fingerprint=args.expect_fingerprint,
+        signer=signer,
     )
     print(f"bundle: {result.bundle.resolve()}")
     print(f"kem: {result.kem}" + (" (auto)" if args.kem == "auto" else ""))
@@ -118,17 +181,33 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     print(f"chunks: {result.chunks}")
     print(f"session id: {result.session_id.hex()}")
     print(f"recipient short fingerprint: {short_fingerprint(result.recipient_fp)}")
+    if signer:
+        print(
+            "signed: Ed25519 (persistent signer; "
+            f"fingerprint: {short_fingerprint(signer.fingerprint)})"
+        )
+    else:
+        print(
+            "signed: Ed25519 (ephemeral per-file signing key; "
+            "signature and public key are sealed inside the bundle)"
+        )
     _print_warnings(warnings)
     return 0
 
 
 def cmd_decrypt(args: argparse.Namespace) -> int:
     identity = load_identity(Path(args.identity))
+    expect_fp = (
+        _expect_signer_fingerprint_value(args.expect_signer_fingerprint)
+        if args.expect_signer_fingerprint
+        else None
+    )
     result = decrypt_file(
         Path(args.bundle),
         identity,
         Path(args.out),
         force=args.force,
+        expected_signer_fingerprint=expect_fp,
     )
     print(f"output: {result.output.resolve()}")
     print(f"plaintext bytes: {result.plaintext_size}")
@@ -136,6 +215,21 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     print(f"kem: {result.kem}")
     print(f"session id: {result.session_id.hex()}")
     print(f"stored filename: {result.filename or '(none)'}")
+    if result.signature_verified:
+        signer_fp = (
+            short_fingerprint(key_fingerprint(result.signer_public_key))
+            if result.signer_public_key
+            else "unknown"
+        )
+        print(
+            "signature: Ed25519 verified OK "
+            f"(signer public key: {result.signer_public_key.hex()[:16]}…, "
+            f"fingerprint: {signer_fp})"
+        )
+        if args.expect_signer_fingerprint:
+            print("signer fingerprint pin: MATCHED")
+    else:
+        print("signature: none (legacy v1/v2 bundle)")
     _print_warnings(identity.warnings)
     return 0
 
@@ -162,6 +256,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     }
     if header.content_hash is not None:
         data["content_hash"] = header.content_hash.hex()
+    if header.ed25519_public_key is not None:
+        data["ed25519_signer_public_key"] = header.ed25519_public_key.hex()
+        data["ed25519_signer_public_key_short"] = short_fingerprint(header.ed25519_public_key.hex())
+    if header.ed25519_signature is not None:
+        data["ed25519_signature"] = header.ed25519_signature.hex()
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True))
         return 0
@@ -181,6 +280,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     print(f"header bytes: {data['header_bytes']}")
     if header.content_hash is not None:
         print(f"content hash: {data['content_hash']}")
+    if header.ed25519_public_key is not None:
+        print(f"ed25519 signer public key: {data['ed25519_signer_public_key']}")
+        print(f"ed25519 signer short: {data['ed25519_signer_public_key_short']}")
+    if header.ed25519_signature is not None:
+        print(f"ed25519 signature: {data['ed25519_signature']}")
     return 0
 
 
@@ -214,6 +318,7 @@ class MenuOutcome:
     code: int
     warnings: int
     error: str
+    note: str = ""
 
 
 def _run(args: list[str]) -> MenuOutcome:
@@ -225,7 +330,18 @@ def _run(args: list[str]) -> MenuOutcome:
     captured_err = stderr.getvalue()
     warnings = sum(line.startswith("warning:") for line in captured_err.splitlines())
     if code == 0:
-        return MenuOutcome(0, warnings, "")
+        note = ""
+        for line in stdout.getvalue().splitlines():
+            if line.startswith("signed: "):
+                note = "Ed25519 signed"
+            elif line.startswith("signature: "):
+                if "verified OK" in line:
+                    note = "Ed25519 signature verified"
+                else:
+                    note = "no Ed25519 signature (legacy bundle)"
+            elif line.startswith("ed25519 signature:"):
+                note = "Ed25519 signature present in header"
+        return MenuOutcome(0, warnings, "", note)
 
     error = next(
         (
@@ -253,7 +369,8 @@ def _menu_keygen() -> MenuOutcome:
 def _menu_keyexport() -> MenuOutcome:
     source = _prompt("Source key directory", "keys")
     folder = _prompt("Output folder", ".")
-    filename = _prompt("Output .pqsealkey filename", "alice.pqsealkey")
+    base = _prompt("Output key name", "alice")
+    filename = base if base.endswith(".pqsealkey") else base + ".pqsealkey"
     out = Path(folder) / filename
     force = _force_if_exists([out], "Output exists; overwrite .pqsealkey?")
     args = ["keyexport", "--from", source, "--out", str(out)]
@@ -277,14 +394,30 @@ def _menu_fingerprint() -> MenuOutcome:
     return _run(["fingerprint", source])
 
 
+def _menu_signer() -> MenuOutcome:
+    out = _prompt("Signer directory", "signer")
+    force = _force_if_exists([Path(out)], "Signer directory exists; overwrite?")
+    args = ["signer", "--out", out]
+    if force:
+        args.append("--force")
+    return _run(args)
+
+
 def _menu_encrypt() -> MenuOutcome:
     file = _prompt("File to encrypt")
     to = _prompt("Recipient key directory or .pqsealkey", "alice")
     folder = _prompt("Output folder")
     kem = _prompt("KEM (auto/768/1024)", "auto")
+    # Optional: persistent signer
+    use_signer = _confirm("Use persistent Ed25519 signer?", default=False)
+    signer_path = None
+    if use_signer:
+        signer_path = _prompt("Signer directory", "signer")
     bundle = Path(folder) / (Path(file).name + ".pqseal")
     force = _force_if_exists([bundle], "Bundle exists; overwrite?")
     args = ["encrypt", file, "--to", to, "--out", str(bundle), "--kem", kem]
+    if signer_path:
+        args.extend(["--signer", signer_path])
     if force:
         args.append("--force")
     return _run(args)
@@ -297,7 +430,18 @@ def _menu_decrypt() -> MenuOutcome:
     header = read_header_from_path(Path(bundle))
     target = Path(folder) / (header.filename or "restored.bin")
     force = _force_if_exists([target], "Output file exists; overwrite?")
+    # Optional: expect-signer-fingerprint pin
+    expect_signer = None
+    if header.ed25519_public_key is not None:
+        pin = _confirm(
+            "Pin the sender's signer fingerprint? (requires --expect-signer-fingerprint)",
+            default=False,
+        )
+        if pin:
+            expect_signer = _prompt("Signer .pub file, signer folder, or hex fingerprint")
     args = ["decrypt", bundle, "--identity", identity, "--out", str(target)]
+    if expect_signer:
+        args.extend(["--expect-signer-fingerprint", expect_signer])
     if force:
         args.append("--force")
     return _run(args)
@@ -348,26 +492,33 @@ MENU_ENTRIES = (
     ),
     MenuEntry(
         "5",
-        "Encrypt a file",
+        "Generate persistent Ed25519 signer",
+        "Signer generation",
+        _menu_signer,
+        "KEYS",
+    ),
+    MenuEntry(
+        "6",
+        "Encrypt a file (Ed25519-signed)",
         "Encryption",
         _menu_encrypt,
         "FILES",
     ),
     MenuEntry(
-        "6",
-        "Decrypt a bundle",
+        "7",
+        "Decrypt a bundle (verify signature)",
         "Decryption",
         _menu_decrypt,
         "FILES",
     ),
     MenuEntry(
-        "7",
-        "Inspect bundle header (no authentication)",
+        "8",
+        "Inspect bundle header & signature",
         "Header inspection",
         _menu_inspect,
         "FILES",
     ),
-    MenuEntry("8", "Exit"),
+    MenuEntry("9", "Exit"),
 )
 MENU_BY_NUMBER = {entry.number: entry for entry in MENU_ENTRIES}
 
@@ -385,10 +536,14 @@ def _clear_screen() -> None:
 def _outcome_status(entry: MenuEntry, outcome: MenuOutcome) -> str:
     if outcome.code != 0:
         return f"{entry.summary} failed: {outcome.error}"
+    extras = []
     if outcome.warnings:
         noun = "warning" if outcome.warnings == 1 else "warnings"
-        return f"{entry.summary} complete ({outcome.warnings} {noun})."
-    return f"{entry.summary} complete."
+        extras.append(f"{outcome.warnings} {noun}")
+    if outcome.note:
+        extras.append(outcome.note)
+    suffix = f" ({', '.join(extras)})" if extras else ""
+    return f"{entry.summary} complete{suffix}."
 
 
 def _render_menu(status: str) -> None:
@@ -414,7 +569,7 @@ def cmd_menu(_args: argparse.Namespace | None = None) -> int:
     while True:
         _render_menu(status)
         try:
-            choice = input("Select option [1-8]: ").strip()
+            choice = input("Select option [1-9]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             return 0
@@ -423,7 +578,7 @@ def cmd_menu(_args: argparse.Namespace | None = None) -> int:
             return 0
         entry = MENU_BY_NUMBER.get(choice)
         if entry is None or entry.handler is None:
-            status = "Invalid option; choose 1-9."
+            status = "Invalid option; choose 1-8."
             continue
         try:
             outcome = entry.handler()
@@ -470,6 +625,11 @@ def build_parser() -> argparse.ArgumentParser:
     fingerprint.add_argument("source", help="key directory or .pqsealkey")
     fingerprint.set_defaults(func=cmd_fingerprint)
 
+    signer = subparsers.add_parser("signer", help="generate a persistent Ed25519 signer")
+    signer.add_argument("--out", default="signer", help="output signer directory (default: signer)")
+    signer.add_argument("--force", action="store_true", help="overwrite existing signer files")
+    signer.set_defaults(func=cmd_signer)
+
     encrypt = subparsers.add_parser("encrypt", help="encrypt a file into a .pqseal bundle")
     encrypt.add_argument("file", help="file to encrypt")
     encrypt.add_argument("--to", required=True, help="recipient key directory or .pqsealkey")
@@ -496,6 +656,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="abort unless the recipient combined fingerprint matches this value",
     )
+    encrypt.add_argument(
+        "--signer",
+        default=None,
+        help="sign with a persistent Ed25519 signer directory instead of an ephemeral key",
+    )
     encrypt.set_defaults(func=cmd_encrypt)
 
     decrypt = subparsers.add_parser("decrypt", help="decrypt a .pqseal bundle")
@@ -503,6 +668,15 @@ def build_parser() -> argparse.ArgumentParser:
     decrypt.add_argument("--identity", required=True, help="private identity key directory")
     decrypt.add_argument("--out", required=True, help="output file or directory")
     decrypt.add_argument("--force", action="store_true", help="overwrite output")
+    decrypt.add_argument(
+        "--expect-signer-fingerprint",
+        default=None,
+        help=(
+            "identify & pin the sender: abort unless the bundle's signer fingerprint matches. "
+            "Accepts the signer .pub file (e.g. D:\\keys\\ed25519.signer.pub), the signer "
+            "directory, or a raw 64-hex-character fingerprint."
+        ),
+    )
     decrypt.set_defaults(func=cmd_decrypt)
 
     inspect = subparsers.add_parser("inspect", help="inspect a bundle header")

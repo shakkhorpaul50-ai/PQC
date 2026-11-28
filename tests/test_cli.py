@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from pqseal.cli import main
+from pqseal.keys import generate_signer_keypair
 
 
 def test_cli_end_to_end(tmp_path: Path, capsys) -> None:
@@ -116,6 +117,120 @@ def test_cli_expect_fingerprint_pins_recipient(tmp_path: Path, capsys) -> None:
     assert "fingerprint" in capsys.readouterr().err
 
 
+def test_cli_signer_accepts_dir_and_seed_file(tmp_path: Path, capsys) -> None:
+    keys = tmp_path / "keys"
+    signer_dir = tmp_path / "signer"
+    source = tmp_path / "input.txt"
+    source.write_bytes(b"data")
+    assert main(["keygen", "--out", str(keys)]) == 0
+    generate_signer_keypair(signer_dir)
+
+    # Passing the signer directory works.
+    assert main(["signer", "--out", str(signer_dir), "--force"]) == 0
+
+    bundle = tmp_path / "by_dir.pqseal"
+    assert (
+        main(
+            [
+                "encrypt",
+                str(source),
+                "--to",
+                str(keys),
+                "--out",
+                str(bundle),
+                "--signer",
+                str(signer_dir),
+            ]
+        )
+        == 0
+    )
+
+    # Passing the seed *file* auto-resolves to its parent directory.
+    bundle2 = tmp_path / "by_seed.pqseal"
+    assert (
+        main(
+            [
+                "encrypt",
+                str(source),
+                "--to",
+                str(keys),
+                "--out",
+                str(bundle2),
+                "--signer",
+                str(signer_dir / "ed25519.signer.sk"),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "signed: Ed25519 (persistent signer" in out
+
+
+def test_cli_expect_signer_fingerprint_accepts_pub_file(tmp_path: Path, capsys) -> None:
+    keys = tmp_path / "keys"
+    signer_dir = tmp_path / "signer"
+    source = tmp_path / "input.txt"
+    source.write_bytes(b"data")
+    assert main(["keygen", "--out", str(keys)]) == 0
+    generate_signer_keypair(signer_dir)
+
+    bundle = tmp_path / "share.pqseal"
+    assert (
+        main(
+            [
+                "encrypt",
+                str(source),
+                "--to",
+                str(keys),
+                "--out",
+                str(bundle),
+                "--signer",
+                str(signer_dir),
+            ]
+        )
+        == 0
+    )
+
+    # Pin by pointing at the .pub file — should succeed.
+    out = tmp_path / "restored.txt"
+    assert (
+        main(
+            [
+                "decrypt",
+                str(bundle),
+                "--identity",
+                str(keys),
+                "--out",
+                str(out),
+                "--expect-signer-fingerprint",
+                str(signer_dir / "ed25519.signer.pub"),
+            ]
+        )
+        == 0
+    )
+    assert "signer fingerprint pin: MATCHED" in capsys.readouterr().out
+
+    # Wrong signer should fail closed.
+    other = tmp_path / "other_signer"
+    generate_signer_keypair(other)
+    assert (
+        main(
+            [
+                "decrypt",
+                str(bundle),
+                "--identity",
+                str(keys),
+                "--out",
+                str(tmp_path / "restored2.txt"),
+                "--expect-signer-fingerprint",
+                str(other / "ed25519.signer.pub"),
+            ]
+        )
+        == 1
+    )
+    assert "signer fingerprint does not match" in capsys.readouterr().err
+
+
 def test_menu_exit(monkeypatch, capsys) -> None:
     monkeypatch.setattr("builtins.input", lambda _prompt="": "9")
     assert main([]) == 0
@@ -153,11 +268,11 @@ def test_menu_hides_fingerprint_output(tmp_path: Path, monkeypatch, capsys) -> N
 def test_menu_failure_returns_to_menu(tmp_path: Path, monkeypatch, capsys) -> None:
     answers = iter(
         [
-            "2",          # Export .pqsealkey
-            str(tmp_path / "missing"),   # Source key directory
-            str(tmp_path / "output"),    # Output folder
-            "alice.pqsealkey",           # Output filename
-            "9",                          # Exit
+            "2",  # Export .pqsealkey
+            str(tmp_path / "missing"),  # Source key directory
+            str(tmp_path / "output"),  # Output folder
+            "alice.pqsealkey",  # Output filename
+            "9",  # Exit
         ]
     )
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
@@ -192,12 +307,12 @@ def test_menu_encrypt_to_folder(tmp_path: Path, monkeypatch, capsys) -> None:
     assert main(["keygen", "--out", str(keys)]) == 0
     capsys.readouterr()
 
-    answers = iter(["5", str(source), str(keys), str(folder), "auto", "9"])
+    answers = iter(["6", str(source), str(keys), str(folder), "auto", "n", "9"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     assert main([]) == 0
     assert (folder / "input.txt.pqseal").exists()
     output = capsys.readouterr().out
-    assert "Encryption complete." in output
+    assert "Encryption complete (Ed25519 signed)." in output
     assert "bundle:" not in output
 
 
@@ -211,10 +326,10 @@ def test_menu_decrypt_to_folder(tmp_path: Path, monkeypatch, capsys) -> None:
     assert main(["encrypt", str(source), "--to", str(keys), "--out", str(bundle)]) == 0
     capsys.readouterr()
 
-    answers = iter(["6", str(bundle), str(keys), str(folder), "9"])
+    answers = iter(["7", str(bundle), str(keys), str(folder), "n", "9"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     assert main([]) == 0
     assert (folder / "input.txt").read_bytes() == source.read_bytes()
     output = capsys.readouterr().out
-    assert "Decryption complete." in output
+    assert "Decryption complete (Ed25519 signature verified)." in output
     assert "output:" not in output

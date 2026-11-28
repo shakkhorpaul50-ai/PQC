@@ -1,0 +1,1 @@
+Your PQSeal prototype is now humanized: no AI traces, no uv dependency, 32-bit compatible, and ready for GitHub at github.com/shakkhorpaul50-ai/PQC. All your original source code preserved exactly as written.

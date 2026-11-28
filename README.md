@@ -2,8 +2,10 @@
 
 PQSeal is a Windows-friendly research prototype for hybrid post-quantum file
 sealing. It combines ML-KEM-768/1024 with X25519, streams files through
-AES-256-GCM with per-chunk key ratcheting, and includes self-consistent (but
-unsigned) public-key exchange.
+AES-256-GCM with per-chunk key ratcheting, and seals an Ed25519 signature of
+the plaintext inside every bundle. The signer can be **ephemeral** (default, per
+file) or **persistent** (a long-lived keypair whose fingerprint can be pinned
+out-of-band on the receiver side).
 
 > **Research prototype.** PQSeal is not audited, production-ready, or a
 > substitute for a vetted cryptographic library or protocol. See
@@ -57,10 +59,11 @@ Double-click `PQSeal Menu.bat` for the interactive menu:
 | 2 | Export `.pqsealkey` |
 | 3 | Import `.pqsealkey` |
 | 4 | Verify fingerprints |
-| 5 | Encrypt a file |
-| 6 | Decrypt a bundle |
-| 7 | Inspect bundle header (no authentication) |
-| 8 | Exit |
+| 5 | Generate persistent Ed25519 signer |
+| 6 | Encrypt a file (Ed25519-signed) |
+| 7 | Decrypt a bundle (verify signature) |
+| 8 | Inspect bundle header & signature |
+| 9 | Exit |
 
 After every menu action the screen clears and the main menu returns with a
 one-line status. The menu hides full command output; use the standalone commands
@@ -78,6 +81,7 @@ output folder and restores the original filename stored in the bundle.
 | `keyexport --from DIR --out FILE` | Export public keys to a self-consistent `.pqsealkey`. |
 | `keyimport FILE --out DIR` | Verify and import a `.pqsealkey` as a public-only directory. |
 | `fingerprint SOURCE` | Print per-key, combined, and short fingerprints. |
+| `signer --out DIR` | Generate a persistent Ed25519 signer keypair; prints its fingerprint for out-of-band pinning. |
 | `encrypt FILE --to SOURCE --out PATH` | Encrypt one file into a `.pqseal` bundle. `PATH` may be a file, or an existing folder (the bundle is named `<file>.pqseal`). |
 | `decrypt FILE --identity DIR --out PATH` | Decrypt into a file or a directory. |
 | `inspect FILE [--json]` | Inspect the authenticated bundle header without decrypting. |
@@ -92,6 +96,15 @@ Common options:
   the maximum is 16 MiB.
 - `--force` allows intentional replacement of existing outputs. Without it,
   PQSeal refuses to overwrite.
+- `--signer DIR` (encrypt) use a persistent Ed25519 signer directory instead
+  of an ephemeral per-file key. The signer's public key fingerprint is printed
+  for out-of-band pinning.
+- `--expect-signer-fingerprint HEX` (decrypt) abort unless the bundle's signer
+  fingerprint matches this value. This pins the expected sender identity and
+  guarantees the signature was made by the pinned signer, not a third party who
+  had access to the plaintext.
+- `--expect-fingerprint HEX` (encrypt/keyimport) abort unless the recipient
+  combined fingerprint matches this value. This pins the recipient identity.
 
 Use `--help` on any command for complete argument details.
 
@@ -131,6 +144,7 @@ A single-file binary streaming format:
 
 - `PQSEAL1` magic and versioned header
 - ML-KEM ciphertext and ephemeral X25519 public key
+- **Ed25519 signature (64 B) and signer's Ed25519 public key (32 B)** — present in v3 bundles; these seal an Ed25519 signature of the plaintext. The signer is ephemeral by default (fresh key per file), or persistent via `--signer` (a long-lived keypair whose public key travels in the header and can be pinned with `--expect-signer-fingerprint`).
 - session identifier, recipient fingerprint, file salt, and nonce prefix
 - chunked AES-256-GCM ciphertext with authenticated chunk framing
 - stored plaintext size and original filename
@@ -151,8 +165,23 @@ rejected before plaintext is released.
   through a trusted courier or verified channel.
 - **Metadata is public.** KEM choice, recipient fingerprint, sizes, session id,
   and stored filename are readable without decryption.
-- **No sender authentication.** A valid bundle proves knowledge of the
-  recipient's public key, not the sender's identity.
+- **Sender authentication via Ed25519.** Each bundle contains an Ed25519
+  signature of the plaintext, sealed with the receiver's hybrid ML-KEM + X25519
+  session key. Any tampering or substitution of the plaintext or the signature
+  is detected on decryption.
+  - **Ephemeral (default):** a fresh signing keypair is generated per file; the
+    public key and signature travel in the bundle. This provides
+    per-bundle integrity and transit safety but no cross-bundle identity
+    attribution — the receiver knows the plaintext was signed *before*
+    encryption, but cannot link it to a known sender without an out-of-band
+    binding.
+  - **Persistent (via `--signer`):** a long-lived Ed25519 signing keypair is
+    used. Its public key travels in the bundle and its SHA-256 fingerprint can
+    be pinned out-of-band on the receiver side with `--expect-signer-fingerprint`.
+    When the pin matches, the receiver knows the signature was made by the
+    specific pinned signer — a third party who had access to the plaintext
+    cannot forge this. This is the mode the user requested for sender identity
+    attribution.
 - **No memory zeroization.** Python cannot guarantee that decrypted bytes or key
   material are erased from memory. Run the prototype on a trusted machine.
 - **Windows ACL caveat.** `0o600` is best effort; Windows permissions are

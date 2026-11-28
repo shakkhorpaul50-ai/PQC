@@ -11,8 +11,10 @@ from pqseal.keys import (
     KEM_PUBLIC_LEN,
     KEY_SPECS,
     generate_key_directory,
+    generate_signer_keypair,
     load_identity,
     load_public_keys,
+    load_signer_keypair,
     normalize_kem,
     write_public_key_directory,
 )
@@ -116,3 +118,88 @@ def test_meta_fingerprint_mismatch_is_rejected(key_dir_copy: Path) -> None:
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     with pytest.raises(KeyMismatchError):
         load_public_keys(key_dir_copy)
+
+
+def test_signer_generates_expected_files(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    signer = generate_signer_keypair(out)
+    assert signer.directory == out
+    assert (out / "ed25519.signer.sk").exists()
+    assert (out / "ed25519.signer.pub").exists()
+    assert (out / "meta.json").exists()
+    assert (out / "ed25519.signer.sk").stat().st_size == 32
+    assert (out / "ed25519.signer.pub").stat().st_size == 32
+    assert len(signer.public_key) == 32
+    assert len(signer.fingerprint) == 64  # hex SHA-256
+    # Private key should be 0o600 (not enforced cross-platform, but file exists)
+
+
+def test_signer_refuses_overwrite(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    generate_signer_keypair(out)
+    with pytest.raises(KeyExistsError):
+        generate_signer_keypair(out)
+
+
+def test_signer_force_replaces(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    first = generate_signer_keypair(out)
+    second = generate_signer_keypair(out, force=True)
+    assert second.public_key != first.public_key
+    assert second.fingerprint != first.fingerprint
+
+
+def test_signer_load_roundtrip(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    original = generate_signer_keypair(out)
+    loaded = load_signer_keypair(out)
+    assert loaded.public_key == original.public_key
+    assert loaded.fingerprint == original.fingerprint
+    assert loaded.directory == original.directory
+    # Verify the private key can sign
+    sig = loaded.private_key.sign(b"test message")
+    public_key = loaded.private_key.public_key()
+    public_key.verify(sig, b"test message")
+
+
+def test_signer_tampered_seed_is_rejected(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    generate_signer_keypair(out)
+    # Corrupt the seed
+    seed_path = out / "ed25519.signer.sk"
+    data = bytearray(seed_path.read_bytes())
+    data[0] ^= 1
+    seed_path.write_bytes(data)
+    with pytest.raises(KeyMismatchError):
+        load_signer_keypair(out)
+
+
+def test_signer_tampered_pub_is_rejected(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    generate_signer_keypair(out)
+    # Corrupt the public key
+    pub_path = out / "ed25519.signer.pub"
+    data = bytearray(pub_path.read_bytes())
+    data[0] ^= 1
+    pub_path.write_bytes(data)
+    with pytest.raises(KeyMismatchError):
+        load_signer_keypair(out)
+
+
+def test_signer_meta_fingerprint_mismatch_is_rejected(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    generate_signer_keypair(out)
+    meta_path = out / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["fingerprint"] = "0" * 64
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(KeyMismatchError):
+        load_signer_keypair(out)
+
+
+def test_signer_legacy_no_meta_warns(tmp_path: Path) -> None:
+    out = tmp_path / "signer"
+    generate_signer_keypair(out)
+    (out / "meta.json").unlink()
+    signer = load_signer_keypair(out)
+    assert any("no meta.json" in w for w in signer.warnings)
